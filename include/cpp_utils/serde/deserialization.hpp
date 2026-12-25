@@ -29,8 +29,11 @@
 #include "../types/concepts.hpp"
 #include "context.hpp"
 #include "special_fields.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <span>
+#include <stdexcept>
+#include <string>
 
 namespace cpp_utils::serde
 {
@@ -46,11 +49,32 @@ namespace details
         return std::as_bytes(std::span { input });
     }
 
+    [[nodiscard]] constexpr std::size_t bytes_left(
+        std::size_t input_size, std::size_t offset) noexcept
+    {
+        return offset < input_size ? input_size - offset : 0;
+    }
+
+    [[noreturn]] inline void throw_past_end(std::size_t input_size, std::size_t offset)
+    {
+        throw std::runtime_error { "Can't read a field at offset " + std::to_string(offset)
+            + ": it goes past the end of the input (" + std::to_string(input_size) + " bytes)" };
+    }
+
+    // Counts and offsets come from the input itself, so a damaged one can ask for anything.
+    constexpr void check_holds(std::size_t input_size, std::size_t offset, std::size_t count,
+        std::size_t element_size)
+    {
+        if (count > bytes_left(input_size, offset) / element_size) [[unlikely]]
+            throw_past_end(input_size, offset);
+    }
+
     std::size_t _load_value_from_memory(std::span<const std::byte> input, std::size_t offset,
         types::concepts::fundamental_type auto& dest, const auto& parent_composite)
     {
         using T = std::decay_t<decltype(dest)>;
         using parent_composite_t = std::decay_t<decltype(parent_composite)>;
+        check_holds(std::size(input), offset, 1, sizeof(T));
         dest = endianness::decode<endianness_t<parent_composite_t>, T>(
             reinterpret_cast<const char*>(input.data()) + offset);
         return offset + sizeof(T);
@@ -62,6 +86,7 @@ namespace details
     {
         using T = std::decay_t<decltype(*dest)>;
         using parent_composite_t = std::decay_t<decltype(parent_composite)>;
+        check_holds(std::size(input), offset, count, sizeof(T));
         endianness::decode_v<endianness_t<parent_composite_t>, T>(
             reinterpret_cast<const char*>(input.data()) + offset, count * sizeof(T), dest);
         return offset + sizeof(T) * count;
@@ -105,18 +130,30 @@ constexpr inline std::size_t load_field(const auto& parent_composite, auto& pars
     const auto count = details::resolve_field_size(parent_composite, array_field, context);
     if (count > 0)
     {
-        array_field.resize(count);
         if constexpr (std::is_compound_v<field_t>)
         {
+            array_field.clear();
+            // When elements have no fixed size, nothing tells whether the input holds that many
+            // before reading them.
+            if constexpr (const_size_field<field_t>)
+            {
+                details::check_holds(std::size(details::to_byte_view(parsing_context)), offset,
+                    count, reflexion::field_size<field_t>());
+                array_field.reserve(count);
+            }
             for (std::size_t i = 0; i < count; ++i)
             {
-                offset = deserialize_fields(array_field[i],
+                array_field.emplace_back();
+                offset = deserialize_fields(array_field.back(),
                     std::forward<decltype(parsing_context)>(parsing_context), offset, context);
             }
             return offset;
         }
         else
         {
+            details::check_holds(std::size(details::to_byte_view(parsing_context)), offset, count,
+                sizeof(field_t));
+            array_field.resize(count);
             return details::_load_values_from_memory(details::to_byte_view(parsing_context),
                 offset, array_field.data(), count, parent_composite);
         }
@@ -131,6 +168,8 @@ constexpr inline std::size_t load_field(const auto& parent_composite, auto& pars
     using field_t = typename array_field_t::value_type;
     const auto bytes = details::resolve_field_size(parent_composite, array_field, context);
     const auto count = bytes / sizeof(field_t);
+    details::check_holds(
+        std::size(details::to_byte_view(parsing_context)), offset, bytes, sizeof(char));
     if (count > 0)
     {
         array_field.resize(count);
@@ -150,7 +189,7 @@ constexpr inline std::size_t load_field(const auto& parent_composite, auto& pars
     using array_field_t = std::decay_t<decltype(array_field)>;
     using field_t = typename array_field_t::value_type;
     constexpr auto field_size = reflexion::field_size<field_t>();
-    const auto count = (parsing_context.size() - offset) / field_size;
+    const auto count = details::bytes_left(parsing_context.size(), offset) / field_size;
 
     if (count > 0)
     {
@@ -216,13 +255,13 @@ constexpr inline std::size_t load_field(const auto&, auto& parsing_context, std:
 {
     using field_t = std::decay_t<decltype(field)>;
     const auto bytes = details::to_byte_view(parsing_context);
-    std::size_t len = 0;
-    while (len < field_t::max_len
-        && std::to_integer<unsigned char>(bytes[offset + len]) != 0)
-        ++len;
-    field.value = std::string {
-        reinterpret_cast<const char*>(bytes.data()) + offset, len
-    };
+    const auto available = details::bytes_left(std::size(bytes), offset);
+    const auto limit = std::min(field_t::max_len, available);
+    const auto* const text = reinterpret_cast<const char*>(bytes.data()) + (limit ? offset : 0);
+    const auto len = static_cast<std::size_t>(std::find(text, text + limit, '\0') - text);
+    if (len == available && len < field_t::max_len)
+        details::throw_past_end(std::size(bytes), offset);
+    field.value = std::string { text, len };
     return offset + field_t::max_len;
 }
 

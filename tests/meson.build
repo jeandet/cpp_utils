@@ -151,6 +151,11 @@ tests = [
         'deps': [cpp_utils_dep, catch2_dep]
     },
     {
+        'name':'TestSerdeInputBounds',
+        'sources': ['serde/test_input_bounds.cpp'],
+        'deps': [cpp_utils_dep, catch2_dep]
+    },
+    {
         'name':'TestSerialization',
         'sources': ['serde/test_serialization.cpp'],
         'deps': [cpp_utils_dep, catch2_dep]
